@@ -79,26 +79,6 @@ func New(name string) *Server {
 	}
 }
 
-// UpdateNotification updates the notification service for a context. If the
-// notification is set to nil, no notifications are generated for the context.
-// The address is the address of the notification service (used in queries)
-// in the host:port format.
-func (e *Server) UpdateNotification(contextID *fwdpb.ContextId, notification fwdcontext.NotificationCallback) error {
-	if contextID == nil {
-		return errors.New("fwd: UpdateNotification failed, No context ID")
-	}
-
-	ctx, err := e.FindContext(contextID)
-	if err != nil {
-		return fmt.Errorf("fwd: UpdateNotification failed, err %v", err)
-	}
-
-	ctx.Lock()
-	ctx.SetNotification(notification)
-	ctx.Unlock()
-	return nil
-}
-
 // ContextCreate creates a new context. Note that if the packet sink and/or
 // notification services are specified but not reachable, the context creation
 // fails.
@@ -865,19 +845,45 @@ func (e *Server) Operation(stream fwdpb.Forwarding_OperationServer) error {
 // NotifySubscribe subscribes to notification for a forwarding context.
 // TODO: Only one notification client is supported per forwarding context.
 func (e *Server) NotifySubscribe(sub *fwdpb.NotifySubscribeRequest, srv fwdpb.Forwarding_NotifySubscribeServer) error {
-	eventCh := make(chan *fwdpb.EventDesc)
-	fn := func(ed *fwdpb.EventDesc) {
-		eventCh <- ed
+	ctx, err := e.FindContext(sub.GetContext())
+	if err != nil {
+		return fmt.Errorf("fwd: NotifySubscribe failed, err %v", err)
 	}
 
-	if err := e.UpdateNotification(sub.GetContext(), fn); err != nil {
+	srvCtx := context.Background()
+	if srv != nil && srv.Context() != nil {
+		srvCtx = srv.Context()
+	}
+
+	eventCh := make(chan *fwdpb.EventDesc)
+	doneCh := make(chan struct{})
+	defer close(doneCh)
+	fn := func(ed *fwdpb.EventDesc) {
+		select {
+		case eventCh <- ed:
+		case <-doneCh:
+		case <-srvCtx.Done():
+		}
+	}
+
+	ctx.Lock()
+	err = ctx.SetNotification(fn)
+	notifDone := ctx.NotificationDone()
+	ctx.Unlock()
+	if err != nil {
 		return err
 	}
 
 	for {
-		e := <-eventCh
-		if err := srv.Send(e); err != nil {
-			return err
+		select {
+		case <-srvCtx.Done():
+			return srvCtx.Err()
+		case <-notifDone:
+			return nil
+		case ev := <-eventCh:
+			if err := srv.Send(ev); err != nil {
+				return err
+			}
 		}
 	}
 }

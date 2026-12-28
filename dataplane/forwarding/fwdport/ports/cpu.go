@@ -63,6 +63,9 @@ func (p *CPUPort) Type() fwdpb.PortType {
 
 // Cleanup releases references held by the table and its entries.
 func (p *CPUPort) Cleanup() {
+	if p.queue != nil {
+		p.queue.Close()
+	}
 	p.input.Cleanup()
 	p.output.Cleanup()
 	p.input = nil
@@ -118,11 +121,13 @@ func (p *CPUPort) punt(v any) {
 	}
 	hostPort, err := packet.Field(fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_HOST_PORT_ID, 0))
 	if err != nil {
+		p.ctx.RUnlock()
 		fwdport.Increment(p, packet.Length(), fwdpb.CounterId_COUNTER_ID_TX_ERROR_PACKETS, fwdpb.CounterId_COUNTER_ID_TX_ERROR_OCTETS)
 		return
 	}
 	ingressID, err := strconv.Atoi(ingressPID.GetObjectId().GetId())
 	if err != nil {
+		p.ctx.RUnlock()
 		return
 	}
 	egressPort, err := packet.Field(fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TARGET_EGRESS_PORT, 0))

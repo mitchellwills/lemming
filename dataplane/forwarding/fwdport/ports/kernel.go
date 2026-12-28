@@ -15,8 +15,10 @@
 package ports
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/google/gopacket"
@@ -40,17 +42,23 @@ func init() {
 	fwdport.Register(fwdpb.PortType_PORT_TYPE_KERNEL, kernelBuilder{})
 }
 
+// kernelReadTimeout matches pcap.BlockForever's 10ms libpcap buffer timeout
+// while using a positive duration so gopacket puts the handle in non-blocking
+// mode and returns pcap.NextErrorTimeoutExpired instead of looping forever.
+const kernelReadTimeout = 10 * time.Millisecond
+
 // kernelPort is a ports that receives from and writes a linux network device.
 type kernelPort struct {
 	fwdobject.Base
-	devName  string
-	input    fwdaction.Actions
-	output   fwdaction.Actions
-	desc     *fwdpb.PortDesc
-	ctx      *fwdcontext.Context // Forwarding context containing the port
-	handle   packetHandle
-	doneCh   chan struct{}
-	ifaceMgr kernel.Interfaces
+	devName   string
+	input     fwdaction.Actions
+	output    fwdaction.Actions
+	desc      *fwdpb.PortDesc
+	ctx       *fwdcontext.Context // Forwarding context containing the port
+	handle    packetHandle
+	doneCh    chan struct{}
+	closeOnce sync.Once
+	ifaceMgr  kernel.Interfaces
 }
 
 type packetHandle interface {
@@ -80,7 +88,11 @@ func (p *kernelPort) Cleanup() {
 	p.input.Cleanup()
 	p.output.Cleanup()
 	defaultLinkWatcher.unwatch(p.devName)
-	close(p.doneCh)
+	p.closeOnce.Do(func() {
+		if p.doneCh != nil {
+			close(p.doneCh)
+		}
+	})
 	p.input = nil
 	p.output = nil
 }
@@ -110,18 +122,35 @@ func (p *kernelPort) Update(upd *fwdpb.PortUpdateDesc) error {
 
 func (p *kernelPort) process() {
 	go func() {
+		defer p.handle.Close()
 		for {
 			select {
 			case <-p.doneCh:
 				log.Warningf("src chan closed: %v", p.devName)
-				p.handle.Close()
 				return
 			default:
 				d, _, err := p.handle.ReadPacketData()
 				if err != nil {
+					if errors.Is(err, pcap.NextErrorTimeoutExpired) {
+						continue
+					}
+					select {
+					case <-p.doneCh:
+						return
+					default:
+					}
 					log.Warningf("err reading packet data for %v: %v", p.devName, err)
-					time.Sleep(2 * time.Second)
+					select {
+					case <-p.doneCh:
+						return
+					case <-time.After(2 * time.Second):
+					}
 					continue
+				}
+				select {
+				case <-p.doneCh:
+					return
+				default:
 				}
 				fwdPkt, err := fwdpacket.New(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET, d)
 				if err != nil {
@@ -191,13 +220,14 @@ func (kernelBuilder) Build(portDesc *fwdpb.PortDesc, ctx *fwdcontext.Context) (f
 		return nil, fmt.Errorf("failed to set link up: %v", err)
 	}
 
-	// Set snaplen to 64KB to capture max size IP packets
-	handle, err := pcap.OpenLive(kp.Kernel.GetDeviceName(), 65536, true, pcap.BlockForever)
+	// Set snaplen to 64KB to capture max size IP packets.
+	handle, err := pcap.OpenLive(kp.Kernel.GetDeviceName(), 65536, true, kernelReadTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create afpacket: %v", err)
 	}
 	if !kp.Kernel.GetAdminState() {
 		if err := netlink.LinkSetDown(l); err != nil {
+			handle.Close()
 			return nil, fmt.Errorf("failed to set link down: %v", err)
 		}
 	}
@@ -210,9 +240,11 @@ func (kernelBuilder) Build(portDesc *fwdpb.PortDesc, ctx *fwdcontext.Context) (f
 	}
 	list := append(fwdport.CounterList, fwdaction.CounterList...)
 	if err := p.InitCounters("", list...); err != nil {
+		handle.Close()
 		return nil, err
 	}
 	if err := defaultLinkWatcher.watch(p.devName, p, p.ctx); err != nil {
+		handle.Close()
 		return nil, err
 	}
 

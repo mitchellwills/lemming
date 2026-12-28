@@ -59,11 +59,14 @@ type hostif struct {
 	remoteMu         sync.Mutex
 	remoteHostifs    map[uint64]*pktiopb.HostPortControlMessage
 	remoteClosers    []func()
+	remoteStreamID   uint64
 	remotePortReq    func(msg *pktiopb.HostPortControlMessage) error
 }
 
 func (hostif *hostif) Reset() {
 	slog.Info("resetting hostif")
+	hostif.remoteMu.Lock()
+	defer hostif.remoteMu.Unlock()
 	for _, closeFn := range hostif.remoteClosers {
 		closeFn()
 	}
@@ -72,6 +75,7 @@ func (hostif *hostif) Reset() {
 	hostif.groupIDToQueue = map[uint64]uint32{}
 	hostif.remoteHostifs = map[uint64]*pktiopb.HostPortControlMessage{}
 	hostif.remotePortReq = nil
+	hostif.remoteStreamID++
 }
 
 const (
@@ -524,26 +528,47 @@ func (hostif *hostif) CPUPacketStream(srv pktiopb.PacketIO_CPUPacketStreamServer
 
 	packetCh := make(chan *pktiopb.PacketIn, 1000)
 	ctx, cancel := context.WithCancel(srv.Context())
+	defer cancel()
 
-	// Since Recv() is blocking and we want this func to return immediately on cancel.
-	// Run the Recv in a separate goroutine.
+	// Since Recv() is blocking and we want this func to return immediately on cancel,
+	// run Recv in a separate goroutine.
 	go func() {
 		for {
 			pkt, err := srv.Recv()
 			if err != nil {
-				continue
+				cancel()
+				return
 			}
-			packetCh <- pkt
+			select {
+			case <-ctx.Done():
+				return
+			case packetCh <- pkt:
+			}
 		}
 	}()
 
+	var sendMu sync.Mutex
+	closed := false
+	defer func() {
+		sendMu.Lock()
+		closed = true
+		sendMu.Unlock()
+	}()
 	fn := func(po *pktiopb.PacketOut) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		if closed {
+			return context.Canceled
+		}
 		return srv.Send(po)
 	}
 
 	fwdCtx.Lock()
-	fwdCtx.SetCPUPortSink(fn, cancel)
+	err = fwdCtx.SetCPUPortSink(fn, cancel)
 	fwdCtx.Unlock()
+	if err != nil {
+		return err
+	}
 
 	for {
 		select {
@@ -578,21 +603,30 @@ func (hostif *hostif) HostPortControl(srv pktiopb.PacketIO_HostPortControlServer
 
 	hostif.remoteMu.Lock()
 	ctx, cancelFn := context.WithCancel(srv.Context())
+	defer cancelFn()
 	hostif.remoteClosers = append(hostif.remoteClosers, func() {
 		slog.InfoContext(srv.Context(), "canceling host port control")
 		cancelFn()
 	})
+	hostif.remoteStreamID++
+	streamID := hostif.remoteStreamID
 
-	errCh := make(chan error)
+	errCh := make(chan error, 1)
+	sendErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
 
 	hostif.remotePortReq = func(msg *pktiopb.HostPortControlMessage) error {
 		if err := srv.Send(msg); err != nil {
-			errCh <- err
+			sendErr(err)
 			return err
 		}
 		resp, err := srv.Recv()
 		if err != nil {
-			errCh <- err
+			sendErr(err)
 			return err
 		}
 		return status.FromProto(resp.GetStatus()).Err()
@@ -601,6 +635,9 @@ func (hostif *hostif) HostPortControl(srv pktiopb.PacketIO_HostPortControlServer
 	// Send all existing hostif.
 	for _, msg := range hostif.remoteHostifs {
 		if err := hostif.remotePortReq(msg); err != nil {
+			if hostif.remoteStreamID == streamID {
+				hostif.remotePortReq = nil
+			}
 			hostif.remoteMu.Unlock()
 			return err
 		}
@@ -619,7 +656,9 @@ func (hostif *hostif) HostPortControl(srv pktiopb.PacketIO_HostPortControlServer
 	}
 
 	hostif.remoteMu.Lock()
-	hostif.remotePortReq = nil
+	if hostif.remoteStreamID == streamID {
+		hostif.remotePortReq = nil
+	}
 	hostif.remoteMu.Unlock()
 	slog.InfoContext(srv.Context(), "cleared host port control channel")
 	return err

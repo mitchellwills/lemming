@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"testing"
@@ -458,6 +459,14 @@ func TestCPUPacketStream(t *testing.T) {
 		}
 		if d := cmp.Diff(got, want, protocmp.Transform(), protocmp.IgnoreFields(&pktiopb.Packet{}, protoreflect.Name("frame"))); d != "" {
 			t.Errorf("PacketStream() failed: diff(-got,+want)\n:%s", d)
+		}
+	})
+	t.Run("close", func(t *testing.T) {
+		if err := s.CloseSend(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Recv(); err != io.EOF {
+			t.Fatalf("Recv() after CloseSend() = %v, want io.EOF", err)
 		}
 	})
 }

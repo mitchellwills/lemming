@@ -65,8 +65,9 @@ type Context struct {
 	Instance     string           // Name of the forwarding engine instance
 	Attributes   fwdattribute.Set
 
-	notifyMu sync.Mutex   // Mutex protecting notification queue
-	notify   *queue.Queue // Notification service
+	notifyMu   sync.Mutex    // Mutex protecting notification queue and done channel
+	notify     *queue.Queue  // Notification service
+	notifyDone chan struct{} // Closed when the current notification queue is replaced or cleared
 
 	eventMu     sync.Mutex // Mutex protecting the event notification
 	nextEventID uint64     // Id of the next event id
@@ -113,27 +114,45 @@ func (ctx *Context) SetNotificationQueue(val *queue.Queue) {
 	ctx.notify = val
 }
 
+// NotificationDone returns a channel that is closed when the current
+// notification service is replaced or disabled.
+func (ctx *Context) NotificationDone() <-chan struct{} {
+	ctx.notifyMu.Lock()
+	defer ctx.notifyMu.Unlock()
+	return ctx.notifyDone
+}
+
 // SetNotification sets the notification service for the context. If the
 // notification service is set to nil, notifications are disabled for the context.
 func (ctx *Context) SetNotification(call NotificationCallback) error {
+	ctx.notifyMu.Lock()
+	if ctx.notify != nil {
+		ctx.notify.Close()
+		ctx.notify = nil
+	}
+	if ctx.notifyDone != nil {
+		close(ctx.notifyDone)
+		ctx.notifyDone = nil
+	}
 	if call == nil {
-		if nq := ctx.GetNotificationQueue(); nq != nil {
-			nq.Close()
-		}
-		ctx.SetNotificationQueue(nil)
+		ctx.notifyMu.Unlock()
 		return nil
 	}
+
+	n, err := queue.NewUnbounded("notification")
+	if err != nil {
+		ctx.notifyMu.Unlock()
+		return err
+	}
+	ctx.notify = n
+	ctx.notifyDone = make(chan struct{})
+	ctx.notifyMu.Unlock()
 
 	h := func(v interface{}) {
 		if event, ok := v.(*fwdpb.EventDesc); ok {
 			call(event)
 		}
 	}
-	n, err := queue.NewUnbounded("notification")
-	if err != nil {
-		return err
-	}
-	ctx.SetNotificationQueue(n)
 	n.Run()
 	go func() {
 		for {
@@ -169,8 +188,12 @@ func (ctx *Context) Notify(event *fwdpb.EventDesc) error {
 
 type CPUPortSink func(*pktiopb.PacketOut) error
 
-// SetCPUPortSink sets the port control service for the context
+// SetCPUPortSink sets the port control service for the context.
+// If a previous sink cleanup function was registered, it is called before replacing it.
 func (ctx *Context) SetCPUPortSink(fn CPUPortSink, doneFn func()) error {
+	if ctx.cpuPortSinkDone != nil {
+		ctx.cpuPortSinkDone()
+	}
 	ctx.cpuPortSink = fn
 	ctx.cpuPortSinkDone = doneFn
 	return nil
@@ -187,10 +210,6 @@ func (ctx *Context) CPUPortSink() CPUPortSink {
 // Then it cleans up the rest of the objects.
 func (ctx *Context) Cleanup(ch chan bool, isPort func(*fwdpb.ObjectId) bool) {
 	ctx.SetNotification(nil)
-
-	if ctx.cpuPortSinkDone != nil {
-		ctx.cpuPortSinkDone()
-	}
 	ctx.SetCPUPortSink(nil, nil)
 
 	ids := ctx.Objects.IDs()

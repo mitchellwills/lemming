@@ -1635,12 +1635,21 @@ func (sw *saiSwitch) bindACLTable(ctx context.Context, aclTableID, stageID strin
 
 type fwdNotifServer struct {
 	fwdpb.Forwarding_NotifySubscribeServer
-	ch chan *fwdpb.EventDesc
+	ctx context.Context
+	ch  chan *fwdpb.EventDesc
+}
+
+func (s *fwdNotifServer) Context() context.Context {
+	return s.ctx
 }
 
 func (s *fwdNotifServer) Send(ed *fwdpb.EventDesc) error {
-	s.ch <- ed
-	return nil
+	select {
+	case s.ch <- ed:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
 }
 
 func (sw *saiSwitch) PortStateChangeNotification(_ *saipb.PortStateChangeNotificationRequest, srv saipb.Switch_PortStateChangeNotificationServer) error {
@@ -1649,8 +1658,11 @@ func (sw *saiSwitch) PortStateChangeNotification(_ *saipb.PortStateChangeNotific
 			Id: sw.dataplane.ID(),
 		},
 	}
+	ctx, cancel := context.WithCancel(srv.Context())
+	defer cancel()
 	fwdSrv := &fwdNotifServer{
-		ch: make(chan *fwdpb.EventDesc, 1),
+		ctx: ctx,
+		ch:  make(chan *fwdpb.EventDesc, 1),
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -1694,6 +1706,8 @@ func (sw *saiSwitch) PortStateChangeNotification(_ *saipb.PortStateChangeNotific
 
 	for {
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case err := <-errCh:
 			for {
 				select {
