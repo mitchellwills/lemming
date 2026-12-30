@@ -233,12 +233,28 @@ func TestNew(t *testing.T) {
 
 			linkAdd = func(l netlink.Link) error {
 				addCalls++
-				if tt.linkAddErr != nil {
-					return tt.linkAddErr
-				}
 				tun, ok := l.(*netlink.Tuntap)
 				if !ok {
 					t.Fatalf("expected *netlink.Tuntap, got %T", l)
+				}
+				if tun.Mode != netlink.TUNTAP_MODE_TAP {
+					t.Errorf("tun.Mode = %v, want %v", tun.Mode, netlink.TUNTAP_MODE_TAP)
+				}
+				wantFlags := netlink.TUNTAP_ONE_QUEUE | netlink.TUNTAP_NO_PI
+				if tun.Flags != wantFlags {
+					t.Errorf("tun.Flags = %#x, want %#x", tun.Flags, wantFlags)
+				}
+				if tun.Flags&netlink.TUNTAP_MULTI_QUEUE != 0 {
+					t.Errorf("tun.Flags = %#x has TUNTAP_MULTI_QUEUE set, want cleared", tun.Flags)
+				}
+				if !tun.NonPersist {
+					t.Errorf("tun.NonPersist = false, want true")
+				}
+				if tun.Queues != 1 {
+					t.Errorf("tun.Queues = %d, want 1", tun.Queues)
+				}
+				if tt.linkAddErr != nil {
+					return tt.linkAddErr
 				}
 				if tt.resolvedName != "" {
 					tun.Name = tt.resolvedName

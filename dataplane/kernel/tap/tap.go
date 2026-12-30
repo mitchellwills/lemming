@@ -53,12 +53,15 @@ func New(msg *pktiopb.HostPortControlMessage) (pktiohandler.PortIO, error) {
 		mac = net.HardwareAddr(bytes.Clone(rawMAC))
 	}
 
+	// Use single-queue mode with TUNTAP_NO_PI: IFF_MULTI_QUEUE allocates 256
+	// TX/RX queues and qdiscs per TAP even when Queues is 1, while Queues: 1
+	// is still required for netlink.LinkAdd to return the opened fd in tap.Fds.
 	tap := &netlink.Tuntap{
 		LinkAttrs: netlink.LinkAttrs{
 			Name: name,
 		},
 		Mode:       netlink.TUNTAP_MODE_TAP,
-		Flags:      netlink.TUNTAP_MULTI_QUEUE_DEFAULTS,
+		Flags:      netlink.TUNTAP_ONE_QUEUE | netlink.TUNTAP_NO_PI,
 		NonPersist: true,
 		Queues:     1,
 	}
