@@ -17,10 +17,10 @@ package main
 import (
 	"context"
 	"flag"
-	"fmt"
 	"log"
 	"log/slog"
 	"net"
+	"strconv"
 
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/logging"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -40,7 +40,8 @@ import (
 )
 
 var (
-	port = flag.Int("port", 50000, "Port for api server")
+	listenAddr = flag.String("listen_addr", "127.0.0.1", "Address for api server to listen on")
+	port       = flag.Int("port", 50000, "Port for api server")
 	// All below flags are not used, kept for now to prevent breaking exsting users, will be removed in future release.
 	_              = flag.String("config_file", "", "Path to config file (deprecated, no-op will always to true in future release)")
 	_              = flag.String("port_map", "", "Map of modeled port names to Linux interface to  as comma seperated list (eg Ethernet8:eth1,Ethernet10,eth2) (deprecated, no-op will be removed in future release)")
@@ -62,7 +63,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer cancel(context.Background())
-	start(*port)
+	start(*listenAddr, *port)
 }
 
 func getLogger() logging.Logger {
@@ -83,13 +84,14 @@ func traceHandler(ctx context.Context, req any, info *grpc.UnaryServerInfo, hand
 	return resp, err
 }
 
-func start(port int) {
+func start(host string, port int) {
 	slog.Info("lucius initialized")
 
-	lis, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	lis, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		log.Fatalf("failed to listen: %v", err)
 	}
+	slog.Info("lucius listening", "addr", lis.Addr().String())
 	logOpts := []logging.Option{logging.WithLogOnEvents(logging.FinishCall), logging.WithLevels(func(code codes.Code) logging.Level {
 		switch code {
 		case codes.OK:
